@@ -1,0 +1,405 @@
+-- Secret Santa Database Schema & Secure RPCs for Supabase
+-- Run this entire script in your Supabase Project -> SQL Editor.
+
+-- 1. Tables
+create table if not exists public.parties (
+  id uuid primary key default gen_random_uuid(),
+  code text unique not null,
+  name text not null,
+  budget text not null,
+  date_note text not null default '',
+  max_members int not null check (max_members >= 3 and max_members <= 30),
+  status text not null default 'lobby' check (status in ('lobby', 'started')),
+  host_token uuid not null default gen_random_uuid(),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.participants (
+  id uuid primary key default gen_random_uuid(),
+  party_id uuid not null references public.parties(id) on delete cascade,
+  name text not null,
+  pin text not null,
+  hint text not null default '',
+  is_host boolean not null default false,
+  participant_token uuid not null default gen_random_uuid(),
+  created_at timestamptz not null default now()
+);
+
+create unique index if not exists participants_party_name_idx
+  on public.participants (party_id, lower(name));
+
+create table if not exists public.assignments (
+  id uuid primary key default gen_random_uuid(),
+  party_id uuid not null references public.parties(id) on delete cascade,
+  giver_id uuid not null references public.participants(id) on delete cascade,
+  recipient_id uuid not null references public.participants(id) on delete cascade,
+  unique (party_id, giver_id),
+  unique (party_id, recipient_id)
+);
+
+-- 2. Lock down direct table access via Row Level Security
+-- Clients interact exclusively through the SECURITY DEFINER functions below
+-- so nobody can read other people's Secret Santa assignments, PINs, or tokens.
+alter table public.parties enable row level security;
+alter table public.participants enable row level security;
+alter table public.assignments enable row level security;
+
+-- 3. Helper: Generate a readable 6-character party code
+create or replace function public._generate_party_code()
+returns text
+language plpgsql
+as $$
+declare
+  chars text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  result text := '';
+  i int;
+begin
+  loop
+    result := '';
+    for i in 1..6 loop
+      result := result || substr(chars, floor(random() * length(chars) + 1)::int, 1);
+    end loop;
+    exit when not exists (select 1 from public.parties where code = result);
+  end loop;
+  return result;
+end;
+$$;
+
+-- 4. RPC: Create a new party (host is automatically included as Member #1)
+create or replace function public.create_party(
+  p_name text,
+  p_budget text,
+  p_date_note text,
+  p_max_members int,
+  p_host_name text,
+  p_host_pin text,
+  p_host_hint text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_code text;
+  v_party public.parties;
+  v_host public.participants;
+begin
+  if length(trim(coalesce(p_name, ''))) < 1 then
+    raise exception 'Party name is required.';
+  end if;
+  if length(trim(coalesce(p_budget, ''))) < 1 then
+    raise exception 'Budget is required.';
+  end if;
+  if p_max_members < 3 or p_max_members > 30 then
+    raise exception 'Number of members must be between 3 and 30.';
+  end if;
+  if length(trim(coalesce(p_host_name, ''))) < 1 then
+    raise exception 'Your name is required.';
+  end if;
+  if length(trim(coalesce(p_host_pin, ''))) < 4 then
+    raise exception 'Please enter a 4-digit PIN.';
+  end if;
+
+  v_code := public._generate_party_code();
+
+  insert into public.parties (code, name, budget, date_note, max_members)
+  values (v_code, trim(p_name), trim(p_budget), trim(coalesce(p_date_note, '')), p_max_members)
+  returning * into v_party;
+
+  insert into public.participants (party_id, name, pin, hint, is_host)
+  values (v_party.id, trim(p_host_name), trim(p_host_pin), trim(coalesce(p_host_hint, '')), true)
+  returning * into v_host;
+
+  return jsonb_build_object(
+    'party_id', v_party.id,
+    'party_code', v_party.code,
+    'participant_id', v_host.id,
+    'participant_token', v_host.participant_token,
+    'host_token', v_party.host_token,
+    'is_host', true
+  );
+end;
+$$;
+
+-- 5. RPC: Join an existing party (or rejoin with matching name + PIN)
+create or replace function public.join_or_rejoin_party(
+  p_code text,
+  p_name text,
+  p_pin text,
+  p_hint text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_party public.parties;
+  v_participant public.participants;
+  v_count int;
+begin
+  select * into v_party
+  from public.parties
+  where code = upper(trim(coalesce(p_code, '')));
+
+  if not found then
+    raise exception 'Party not found. Double-check the party code.';
+  end if;
+
+  if length(trim(coalesce(p_name, ''))) < 1 then
+    raise exception 'Please enter your name.';
+  end if;
+  if length(trim(coalesce(p_pin, ''))) < 4 then
+    raise exception 'Please enter your 4-digit PIN.';
+  end if;
+
+  -- Check if this friend already joined
+  select * into v_participant
+  from public.participants
+  where party_id = v_party.id and lower(name) = lower(trim(p_name));
+
+  if found then
+    if v_participant.pin <> trim(p_pin) then
+      raise exception 'That name is already in this party, or the 4-digit PIN is incorrect.';
+    end if;
+
+    return jsonb_build_object(
+      'party_id', v_party.id,
+      'party_code', v_party.code,
+      'participant_id', v_participant.id,
+      'participant_token', v_participant.participant_token,
+      'host_token', case when v_participant.is_host then v_party.host_token else null end,
+      'is_host', v_participant.is_host
+    );
+  end if;
+
+  -- New participant joining
+  if v_party.status <> 'lobby' then
+    raise exception 'This party has already started and locked in its participants.';
+  end if;
+
+  select count(*) into v_count
+  from public.participants
+  where party_id = v_party.id;
+
+  if v_count >= v_party.max_members then
+    raise exception 'This party is already full (%/% members).', v_count, v_party.max_members;
+  end if;
+
+  insert into public.participants (party_id, name, pin, hint, is_host)
+  values (v_party.id, trim(p_name), trim(p_pin), trim(coalesce(p_hint, '')), false)
+  returning * into v_participant;
+
+  return jsonb_build_object(
+    'party_id', v_party.id,
+    'party_code', v_party.code,
+    'participant_id', v_participant.id,
+    'participant_token', v_participant.participant_token,
+    'host_token', null,
+    'is_host', false
+  );
+end;
+$$;
+
+-- 6. RPC: Fetch party lobby & ONLY the caller's own Secret Santa match
+create or replace function public.get_party_state(
+  p_code text,
+  p_participant_token uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_party public.parties;
+  v_me public.participants;
+  v_members jsonb;
+  v_recipient public.participants;
+  v_assignment jsonb := null;
+begin
+  select * into v_party
+  from public.parties
+  where code = upper(trim(coalesce(p_code, '')));
+
+  if not found then
+    raise exception 'Party not found or was deleted.';
+  end if;
+
+  select * into v_me
+  from public.participants
+  where party_id = v_party.id and participant_token = p_participant_token;
+
+  if not found then
+    raise exception 'Session expired. Please rejoin with your name, party code, and PIN.';
+  end if;
+
+  select coalesce(jsonb_agg(
+    jsonb_build_object(
+      'id', p.id,
+      'name', p.name,
+      'hint', p.hint,
+      'is_host', p.is_host
+    ) order by p.created_at asc
+  ), '[]'::jsonb)
+  into v_members
+  from public.participants p
+  where p.party_id = v_party.id;
+
+  if v_party.status = 'started' then
+    select r.* into v_recipient
+    from public.assignments a
+    join public.participants r on r.id = a.recipient_id
+    where a.party_id = v_party.id and a.giver_id = v_me.id;
+
+    if found then
+      v_assignment := jsonb_build_object(
+        'recipient_name', v_recipient.name,
+        'recipient_hint', v_recipient.hint
+      );
+    end if;
+  end if;
+
+  return jsonb_build_object(
+    'party', jsonb_build_object(
+      'code', v_party.code,
+      'name', v_party.name,
+      'budget', v_party.budget,
+      'date_note', v_party.date_note,
+      'max_members', v_party.max_members,
+      'status', v_party.status
+    ),
+    'me', jsonb_build_object(
+      'id', v_me.id,
+      'name', v_me.name,
+      'hint', v_me.hint,
+      'is_host', v_me.is_host
+    ),
+    'members', v_members,
+    'my_assignment', v_assignment
+  );
+end;
+$$;
+
+-- 7. RPC: Update your own wish / gift hint
+create or replace function public.update_my_hint(
+  p_code text,
+  p_participant_token uuid,
+  p_hint text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_party_id uuid;
+begin
+  select id into v_party_id
+  from public.parties
+  where code = upper(trim(coalesce(p_code, '')));
+
+  if not found then
+    raise exception 'Party not found.';
+  end if;
+
+  update public.participants
+  set hint = trim(coalesce(p_hint, ''))
+  where party_id = v_party_id and participant_token = p_participant_token;
+end;
+$$;
+
+-- 8. RPC: Host locks in participants and draws Secret Santa matches
+create or replace function public.start_party(
+  p_code text,
+  p_host_token uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_party public.parties;
+  v_ids uuid[];
+  v_n int;
+  v_i int;
+begin
+  select * into v_party
+  from public.parties
+  where code = upper(trim(coalesce(p_code, '')));
+
+  if not found then
+    raise exception 'Party not found.';
+  end if;
+
+  if v_party.host_token <> p_host_token then
+    raise exception 'Only the host can start the party.';
+  end if;
+
+  if v_party.status = 'started' then
+    return;
+  end if;
+
+  select array_agg(id order by random()) into v_ids
+  from public.participants
+  where party_id = v_party.id;
+
+  v_n := coalesce(array_length(v_ids, 1), 0);
+  if v_n < 3 then
+    raise exception 'At least 3 members must join before starting.';
+  end if;
+
+  -- Cyclic shift over a random permutation guarantees a valid derangement
+  for v_i in 1..v_n loop
+    insert into public.assignments (party_id, giver_id, recipient_id)
+    values (
+      v_party.id,
+      v_ids[v_i],
+      v_ids[(v_i % v_n) + 1]
+    );
+  end loop;
+
+  update public.parties
+  set status = 'started'
+  where id = v_party.id;
+end;
+$$;
+
+-- 9. RPC: Host deletes a party
+create or replace function public.delete_party(
+  p_code text,
+  p_host_token uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_party public.parties;
+begin
+  select * into v_party
+  from public.parties
+  where code = upper(trim(coalesce(p_code, '')));
+
+  if not found then
+    raise exception 'Party not found.';
+  end if;
+
+  if v_party.host_token <> p_host_token then
+    raise exception 'Only the host can delete this party.';
+  end if;
+
+  delete from public.parties where id = v_party.id;
+end;
+$$;
+
+-- Grant execute permissions to anon & authenticated roles
+grant execute on function public.create_party(text, text, text, int, text, text, text) to anon, authenticated;
+grant execute on function public.join_or_rejoin_party(text, text, text, text) to anon, authenticated;
+grant execute on function public.get_party_state(text, uuid) to anon, authenticated;
+grant execute on function public.update_my_hint(text, uuid, text) to anon, authenticated;
+grant execute on function public.start_party(text, uuid) to anon, authenticated;
+grant execute on function public.delete_party(text, uuid) to anon, authenticated;

@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>North Pole Exchange — Secret Santa</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,700&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Heatwave WebGL background -->
+  <canvas id="heatwave-canvas" aria-hidden="true"></canvas>
+
+  <!-- Interactive Crosshair overlay -->
+  <canvas id="crosshair-canvas" aria-hidden="true"></canvas>
+
+  <div class="app-shell">
+    <header class="site-header">
+      <div class="brand">
+        <div class="brand-crest" aria-hidden="true">🎁</div>
+        <div>
+          <p class="brand-eyebrow">Holiday Gift Exchange</p>
+          <h1 class="brand-title">Secret Santa</h1>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <button id="sound-toggle" class="pill-btn" type="button" title="Toggle festive chimes">
+          <span class="pill-icon" aria-hidden="true">🔔</span>
+          <span id="sound-label">Chimes: On</span>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <!-- CONFIG WARNING (shown if Supabase URL/Key are empty in config.js) -->
+      <div id="config-warning" class="host-warning-banner" hidden>
+        <div class="host-warning-copy">
+          <strong>⚙ Supabase Setup Needed</strong>
+          <span>
+            Add your <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code> in <code>config.js</code> and run <code>supabase/schema.sql</code> in your Supabase SQL Editor. See <code>README.md</code> for the 2-minute guide.
+          </span>
+        </div>
+      </div>
+
+      <!-- VIEW 1: LOGIN (USERNAME + 4-DIGIT PIN) -->
+      <section id="login-view" class="login-shell">
+        <form id="login-form" class="panel auth-card login-card" novalidate>
+          <span class="badge badge-gold">Welcome</span>
+          <h2>Sign In to Secret Santa</h2>
+          <p class="subtitle">
+            Enter your name and a 4-digit PIN. This keeps your Secret Santa match private across devices.
+          </p>
+
+          <div class="form-stack">
+            <label class="field">
+              <span>Your Name</span>
+              <input
+                id="login-username"
+                type="text"
+                placeholder="e.g. Alex"
+                maxlength="40"
+                required
+              />
+            </label>
+            <label class="field">
+              <span>4-Digit PIN</span>
+              <input
+                id="login-pin"
+                type="password"
+                inputmode="numeric"
+                maxlength="4"
+                placeholder="••••"
+                required
+              />
+            </label>
+          </div>
+
+          <div id="login-error" class="alert-error" role="alert" hidden></div>
+
+          <button id="login-submit-btn" class="primary-btn full-width" type="submit">
+            <span>Continue</span>
+            <span aria-hidden="true">→</span>
+          </button>
+        </form>
+      </section>
+
+      <!-- VIEW 2: HUB (JOIN OR CREATE PARTY) -->
+      <section id="landing-view" class="landing-stack" hidden>
+        <div class="user-bar panel">
+          <div class="user-bar-info">
+            <span class="badge">Signed In</span>
+            <strong id="signed-in-name">Alex</strong>
+          </div>
+          <button id="logout-btn" class="ghost-btn" type="button">Switch User</button>
+        </div>
+
+        <div class="landing-grid">
+          <!-- JOIN EXISTING PARTY -->
+          <form id="join-form" class="panel auth-card" novalidate>
+            <span class="badge">Join a Party</span>
+            <h2>Enter Party Code</h2>
+            <p class="subtitle">
+              Have a party code from a friend? Enter it below to join or reopen your match.
+            </p>
+
+            <div class="form-stack">
+              <label class="field">
+                <span>Party Code</span>
+                <input
+                  id="join-code"
+                  type="text"
+                  placeholder="e.g. XMAS42"
+                  maxlength="10"
+                  autocomplete="off"
+                  required
+                />
+              </label>
+              <label class="field">
+                <span>Your Wish / Gift Hint <small class="field-note">(optional)</small></span>
+                <input
+                  id="join-hint"
+                  type="text"
+                  placeholder="e.g. Cozy socks, pour-over coffee"
+                  maxlength="80"
+                />
+              </label>
+            </div>
+
+            <div id="join-error" class="alert-error" role="alert" hidden></div>
+
+            <button id="join-submit-btn" class="primary-btn full-width" type="submit">
+              <span>Open Party</span>
+              <span aria-hidden="true">🎄</span>
+            </button>
+          </form>
+
+          <!-- CREATE NEW PARTY -->
+          <form id="create-form" class="panel auth-card" novalidate>
+            <span class="badge badge-gold">Host a Game</span>
+            <h2>Create a New Party</h2>
+            <p class="subtitle">
+              Set the budget and group size. As the host, you're automatically included in the draw!
+            </p>
+
+            <div class="form-stack">
+              <label class="field">
+                <span>Party Name</span>
+                <input
+                  id="create-party-name"
+                  type="text"
+                  placeholder="e.g. The Squad Secret Santa"
+                  maxlength="60"
+                  required
+                />
+              </label>
+
+              <div class="two-col">
+                <label class="field">
+                  <span>Gift Budget</span>
+                  <input
+                    id="create-budget"
+                    type="text"
+                    placeholder="e.g. $25"
+                    maxlength="30"
+                    required
+                  />
+                </label>
+                <label class="field">
+                  <span>Number of Members</span>
+                  <input
+                    id="create-max-members"
+                    type="number"
+                    min="3"
+                    max="30"
+                    value="6"
+                    required
+                  />
+                </label>
+              </div>
+
+              <label class="field">
+                <span>Exchange Date / Note <small class="field-note">(optional)</small></span>
+                <input
+                  id="create-date-note"
+                  type="text"
+                  placeholder="e.g. Dec 24 at 7 PM"
+                  maxlength="50"
+                />
+              </label>
+
+              <label class="field">
+                <span>Your Wish / Gift Hint <small class="field-note">(optional)</small></span>
+                <input
+                  id="create-host-hint"
+                  type="text"
+                  placeholder="e.g. Sci-fi books, dark chocolate"
+                  maxlength="80"
+                />
+              </label>
+            </div>
+
+            <div id="create-error" class="alert-error" role="alert" hidden></div>
+
+            <button id="create-submit-btn" class="secondary-btn full-width" type="submit">
+              <span>Create Party &amp; Get Code</span>
+              <span aria-hidden="true">🎁</span>
+            </button>
+          </form>
+        </div>
+
+        <!-- SAVED PARTIES IN THIS BROWSER -->
+        <section id="recent-parties-panel" class="panel" hidden>
+          <div class="participants-header">
+            <div>
+              <h3>Your Recent Parties</h3>
+              <p class="hint-text">Jump back into a party you already joined or hosted on this device.</p>
+            </div>
+          </div>
+          <div id="recent-parties-list" class="recent-parties-list"></div>
+        </section>
+      </section>
+
+      <!-- VIEW 2: PARTY PAGE (LOBBY + MATCH REVEAL) -->
+      <section id="party-view" class="panel" hidden>
+        <div class="panel-header">
+          <div>
+            <div class="party-badges">
+              <span id="party-status-badge" class="badge">Lobby Open</span>
+              <span id="party-budget-badge" class="badge badge-gold">Budget: $25</span>
+            </div>
+            <h2 id="party-title">Secret Santa Party</h2>
+            <p id="party-meta" class="subtitle"></p>
+          </div>
+
+          <div class="hub-actions">
+            <button id="refresh-party-btn" class="ghost-btn" type="button">↻ Refresh</button>
+            <button id="leave-view-btn" class="ghost-btn" type="button">← Switch Party</button>
+          </div>
+        </div>
+
+        <!-- INVITE CODE BAR -->
+        <div class="invite-code-bar">
+          <div class="invite-code-info">
+            <span class="invite-label">Party Code</span>
+            <strong id="party-code-display" class="party-code-text">------</strong>
+          </div>
+          <div class="invite-code-actions">
+            <button id="copy-code-btn" class="ghost-btn" type="button">Copy Code</button>
+            <button id="copy-invite-link-btn" class="secondary-btn" type="button">🔗 Copy Invite Link</button>
+          </div>
+        </div>
+
+        <!-- HOST CONTROLS (ONLY VISIBLE TO HOST) -->
+        <div id="host-controls-bar" class="host-controls-bar" hidden>
+          <div class="host-controls-copy">
+            <strong>Host Controls</strong>
+            <span id="host-status-hint">Waiting for friends to join before locking in.</span>
+          </div>
+          <div class="host-controls-buttons">
+            <button id="start-party-btn" class="primary-btn" type="button">
+              <span>Start &amp; Lock Participants</span>
+              <span aria-hidden="true">🔒</span>
+            </button>
+            <button id="delete-party-btn" class="danger-btn" type="button">Delete Party</button>
+          </div>
+        </div>
+
+        <!-- SECRET MATCH REVEAL CARD (SHOWN ONCE STARTED) -->
+        <div id="match-section" class="match-section" hidden>
+          <div id="match-locked" class="match-card">
+            <div class="gift-box-illustration" aria-hidden="true">
+              <div class="gift-lid"></div>
+              <div class="gift-body"></div>
+              <div class="gift-ribbon-v"></div>
+              <div class="gift-ribbon-h"></div>
+            </div>
+            <h3>The Names Are Drawn!</h3>
+            <p class="subtitle">
+              Only <strong>you</strong> can see who you are gifting. Make sure nobody is peeking over your shoulder!
+            </p>
+            <button id="unwrap-match-btn" class="primary-btn" type="button">
+              <span>Unwrap My Secret Santa Match</span>
+              <span aria-hidden="true">✨</span>
+            </button>
+          </div>
+
+          <div id="match-revealed" class="match-card" hidden>
+            <p class="reveal-eyebrow">You are Secret Santa for</p>
+            <div id="match-recipient-name" class="recipient-banner"></div>
+            <div id="match-recipient-hint" class="recipient-hint-box" hidden></div>
+            <p id="match-budget-reminder" class="modal-meta"></p>
+            <button id="hide-match-btn" class="ghost-btn" type="button">Hide My Match</button>
+          </div>
+        </div>
+
+        <!-- MY WISH / HINT EDITOR -->
+        <form id="my-hint-form" class="my-hint-bar">
+          <label class="field grow-field">
+            <span>Your Wish / Gift Hint <small class="field-note">(helps your Secret Santa pick a gift)</small></span>
+            <input
+              id="my-hint-input"
+              type="text"
+              placeholder="e.g. Coffee beans, cozy blanket, board games..."
+              maxlength="80"
+            />
+          </label>
+          <button id="save-hint-btn" class="secondary-btn" type="submit">Save Hint</button>
+        </form>
+
+        <!-- PARTICIPANTS ORBIT CAROUSEL -->
+        <div class="participants-header">
+          <div>
+            <h3>Participants (<span id="roster-count">0 / 6</span>)</h3>
+            <p id="roster-subtext" class="hint-text">Drag the orbit or click any member to bring them forward.</p>
+          </div>
+        </div>
+
+        <div id="orbit-roster" class="orbit-roster"></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="config.js"></script>
+  <script src="effects.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
