@@ -746,10 +746,14 @@
 
     const count = state.partyData.members.length;
     const max = state.partyData.party.max_members;
+    const needsPrivateReview = state.userProfile?.email?.toLowerCase() === "sugesharshan2020@gmail.com";
+    const drawDescription = needsPrivateReview
+      ? "create a private random draw for your review"
+      : "draw random matches and publish them for everyone";
     const confirmMsg =
       count < max
-        ? `Only ${count} of ${max} friends have joined so far. Lock in these ${count} participants and create a private random draw for your review?`
-        : `Lock in all ${count} participants and create a private random draw for your review?`;
+        ? `Only ${count} of ${max} friends have joined so far. Lock in these ${count} participants, then ${drawDescription}?`
+        : `Lock in all ${count} participants, then ${drawDescription}?`;
 
     if (!window.confirm(confirmMsg)) return;
 
@@ -766,7 +770,9 @@
       await fetchPartyState(false);
       playFestiveChime([587.33, 739.99, 880, 1174.66]);
       burstConfetti();
-      showToast("Random draw is ready for review.");
+      showToast(state.partyData?.party?.status === "review"
+        ? "Random draw is ready for your private review."
+        : "Random matches published! Everyone can now view their own match.");
     } finally {
       els.startPartyBtn.disabled = false;
     }

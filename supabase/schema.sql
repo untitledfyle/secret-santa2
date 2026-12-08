@@ -272,7 +272,7 @@ begin
     raise exception 'This party session belongs to a different Google account. Rejoin with your account.';
   end if;
 
-  v_is_reviewer := lower(coalesce(auth.jwt() ->> 'email', '')) = 'sugesharshan2020@gmail.com';
+  v_is_reviewer := lower(trim(coalesce(auth.jwt() ->> 'email', ''))) = 'sugesharshan2020@gmail.com';
 
   select coalesce(jsonb_agg(
     jsonb_build_object(
@@ -423,7 +423,10 @@ begin
   end loop;
 
   update public.parties
-  set status = 'review'
+  set status = case
+    when lower(trim(coalesce(auth.jwt() ->> 'email', ''))) = 'sugesharshan2020@gmail.com' then 'review'
+    else 'started'
+  end
   where id = v_party.id;
 end;
 $$;
@@ -452,7 +455,7 @@ begin
   where code = upper(trim(coalesce(p_code, '')));
   if not found then raise exception 'Party not found.'; end if;
 
-  if lower(coalesce(auth.jwt() ->> 'email', '')) <> 'sugesharshan2020@gmail.com' then
+  if lower(trim(coalesce(auth.jwt() ->> 'email', ''))) <> 'sugesharshan2020@gmail.com' then
     raise exception 'Reviewer sign-in is not authorized.';
   end if;
   if v_party.status <> 'review' then
