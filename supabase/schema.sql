@@ -22,6 +22,7 @@ alter table public.parties add constraint parties_status_check
 create table if not exists public.participants (
   id uuid primary key default gen_random_uuid(),
   party_id uuid not null references public.parties(id) on delete cascade,
+  auth_user_id uuid references auth.users(id) on delete set null,
   name text not null,
   pin text not null,
   hint text not null default '',
@@ -29,6 +30,10 @@ create table if not exists public.participants (
   participant_token uuid not null default gen_random_uuid(),
   created_at timestamptz not null default now()
 );
+
+alter table public.participants add column if not exists auth_user_id uuid references auth.users(id) on delete set null;
+create unique index if not exists participants_party_auth_user_idx
+  on public.participants (party_id, auth_user_id) where auth_user_id is not null;
 
 create unique index if not exists participants_party_name_idx
   on public.participants (party_id, lower(name));
@@ -90,6 +95,9 @@ declare
   v_party public.parties;
   v_host public.participants;
 begin
+  if auth.uid() is null then
+    raise exception 'Sign in with Google before creating a party.';
+  end if;
   if length(trim(coalesce(p_name, ''))) < 1 then
     raise exception 'Party name is required.';
   end if;
@@ -102,18 +110,14 @@ begin
   if length(trim(coalesce(p_host_name, ''))) < 1 then
     raise exception 'Your name is required.';
   end if;
-  if length(trim(coalesce(p_host_pin, ''))) < 4 then
-    raise exception 'Please enter a 4-digit PIN.';
-  end if;
-
   v_code := public._generate_party_code();
 
   insert into public.parties (code, name, budget, date_note, max_members)
   values (v_code, trim(p_name), trim(p_budget), trim(coalesce(p_date_note, '')), p_max_members)
   returning * into v_party;
 
-  insert into public.participants (party_id, name, pin, hint, is_host)
-  values (v_party.id, trim(p_host_name), trim(p_host_pin), trim(coalesce(p_host_hint, '')), true)
+  insert into public.participants (party_id, auth_user_id, name, pin, hint, is_host)
+  values (v_party.id, auth.uid(), trim(p_host_name), gen_random_uuid()::text, trim(coalesce(p_host_hint, '')), true)
   returning * into v_host;
 
   return jsonb_build_object(
@@ -144,6 +148,9 @@ declare
   v_participant public.participants;
   v_count int;
 begin
+  if auth.uid() is null then
+    raise exception 'Sign in with Google before joining a party.';
+  end if;
   select * into v_party
   from public.parties
   where code = upper(trim(coalesce(p_code, '')));
@@ -155,8 +162,21 @@ begin
   if length(trim(coalesce(p_name, ''))) < 1 then
     raise exception 'Please enter your name.';
   end if;
-  if length(trim(coalesce(p_pin, ''))) < 4 then
-    raise exception 'Please enter your 4-digit PIN.';
+
+  -- Reopen a participant already linked to this Google account.
+  select * into v_participant
+  from public.participants
+  where party_id = v_party.id and auth_user_id = auth.uid();
+  if found then
+    update public.participants set hint = trim(coalesce(p_hint, '')) where id = v_participant.id;
+    return jsonb_build_object(
+      'party_id', v_party.id,
+      'party_code', v_party.code,
+      'participant_id', v_participant.id,
+      'participant_token', v_participant.participant_token,
+      'host_token', case when v_participant.is_host then v_party.host_token else null end,
+      'is_host', v_participant.is_host
+    );
   end if;
 
   -- Check if this friend already joined
@@ -165,9 +185,14 @@ begin
   where party_id = v_party.id and lower(name) = lower(trim(p_name));
 
   if found then
-    if v_participant.pin <> trim(p_pin) then
-      raise exception 'That name is already in this party, or the 4-digit PIN is incorrect.';
+    if v_participant.auth_user_id is not null then
+      raise exception 'That party name is linked to another Google account.';
     end if;
+    if length(trim(coalesce(p_pin, ''))) <> 4 or v_participant.pin <> trim(p_pin) then
+      raise exception 'That name is already in this party. Enter its old PIN to link it to your Google account.';
+    end if;
+
+    update public.participants set auth_user_id = auth.uid() where id = v_participant.id;
 
     return jsonb_build_object(
       'party_id', v_party.id,
@@ -192,8 +217,8 @@ begin
     raise exception 'This party is already full (%/% members).', v_count, v_party.max_members;
   end if;
 
-  insert into public.participants (party_id, name, pin, hint, is_host)
-  values (v_party.id, trim(p_name), trim(p_pin), trim(coalesce(p_hint, '')), false)
+  insert into public.participants (party_id, auth_user_id, name, pin, hint, is_host)
+  values (v_party.id, auth.uid(), trim(p_name), gen_random_uuid()::text, trim(coalesce(p_hint, '')), false)
   returning * into v_participant;
 
   return jsonb_build_object(
@@ -208,6 +233,8 @@ end;
 $$;
 
 -- 6. RPC: Fetch party lobby & ONLY the caller's own Secret Santa match
+drop function if exists public.get_party_state(text, uuid);
+drop function if exists public.get_party_state(text, uuid, text, text);
 create or replace function public.get_party_state(
   p_code text,
   p_participant_token uuid
@@ -241,8 +268,11 @@ begin
   if not found then
     raise exception 'Session expired. Please rejoin with your name, party code, and PIN.';
   end if;
+  if v_me.auth_user_id is distinct from auth.uid() then
+    raise exception 'This party session belongs to a different Google account. Rejoin with your account.';
+  end if;
 
-  v_is_reviewer := lower(v_me.name) = 'sugesh' and v_me.pin = '7485';
+  v_is_reviewer := lower(coalesce(auth.jwt() ->> 'email', '')) = 'sugesharshan2020@gmail.com';
 
   select coalesce(jsonb_agg(
     jsonb_build_object(
@@ -331,7 +361,7 @@ begin
 
   update public.participants
   set hint = trim(coalesce(p_hint, ''))
-  where party_id = v_party_id and participant_token = p_participant_token;
+  where party_id = v_party_id and participant_token = p_participant_token and auth_user_id = auth.uid();
 end;
 $$;
 
@@ -361,6 +391,12 @@ begin
 
   if v_party.host_token <> p_host_token then
     raise exception 'Only the host can start the party.';
+  end if;
+  if not exists (
+    select 1 from public.participants p
+    where p.party_id = v_party.id and p.is_host and p.auth_user_id = auth.uid()
+  ) then
+    raise exception 'Only the host Google account can start the party.';
   end if;
 
   if v_party.status <> 'lobby' then
@@ -393,9 +429,10 @@ end;
 $$;
 
 -- 8a. Private reviewer edits the proposed draw, then publishes it for members.
+drop function if exists public.review_party_assignments(text, uuid, jsonb, boolean);
+drop function if exists public.review_party_assignments(text, text, text, jsonb, boolean);
 create or replace function public.review_party_assignments(
   p_code text,
-  p_participant_token uuid,
   p_assignments jsonb,
   p_approve boolean
 )
@@ -406,7 +443,6 @@ set search_path = public
 as $$
 declare
   v_party public.parties;
-  v_reviewer public.participants;
   v_member_count int;
   v_row_count int;
   v_distinct_givers int;
@@ -416,10 +452,8 @@ begin
   where code = upper(trim(coalesce(p_code, '')));
   if not found then raise exception 'Party not found.'; end if;
 
-  select * into v_reviewer from public.participants
-  where party_id = v_party.id and participant_token = p_participant_token;
-  if not found or lower(v_reviewer.name) <> 'sugesh' or v_reviewer.pin <> '7485' then
-    raise exception 'Only sugesh can review and publish assignments.';
+  if lower(coalesce(auth.jwt() ->> 'email', '')) <> 'sugesharshan2020@gmail.com' then
+    raise exception 'Reviewer sign-in is not authorized.';
   end if;
   if v_party.status <> 'review' then
     raise exception 'Assignments are not waiting for review.';
@@ -481,6 +515,12 @@ begin
   if v_party.host_token <> p_host_token then
     raise exception 'Only the host can delete this party.';
   end if;
+  if not exists (
+    select 1 from public.participants p
+    where p.party_id = v_party.id and p.is_host and p.auth_user_id = auth.uid()
+  ) then
+    raise exception 'Only the host Google account can delete this party.';
+  end if;
 
   delete from public.parties where id = v_party.id;
 end;
@@ -492,5 +532,5 @@ grant execute on function public.join_or_rejoin_party(text, text, text, text) to
 grant execute on function public.get_party_state(text, uuid) to anon, authenticated;
 grant execute on function public.update_my_hint(text, uuid, text) to anon, authenticated;
 grant execute on function public.start_party(text, uuid) to anon, authenticated;
-grant execute on function public.review_party_assignments(text, uuid, jsonb, boolean) to anon, authenticated;
+grant execute on function public.review_party_assignments(text, jsonb, boolean) to anon, authenticated;
 grant execute on function public.delete_party(text, uuid) to anon, authenticated;

@@ -10,7 +10,7 @@
     supabase: null,
     configured: false,
     soundOn: true,
-    userProfile: null, // { username, pin }
+    userProfile: null, // { username, email, pin }
     activeSession: null, // { partyCode, participantToken, hostToken, isHost, name, partyName }
     partyData: null, // response from get_party_state
     matchRevealed: false,
@@ -24,10 +24,8 @@
     landingView: document.getElementById("landing-view"),
     partyView: document.getElementById("party-view"),
 
-    loginForm: document.getElementById("login-form"),
-    loginUsername: document.getElementById("login-username"),
-    loginPin: document.getElementById("login-pin"),
     loginError: document.getElementById("login-error"),
+    googleSignInBtn: document.getElementById("google-signin-btn"),
     signedInName: document.getElementById("signed-in-name"),
     logoutBtn: document.getElementById("logout-btn"),
 
@@ -36,6 +34,8 @@
 
     joinForm: document.getElementById("join-form"),
     joinCode: document.getElementById("join-code"),
+    joinName: document.getElementById("join-name"),
+    joinLegacyPin: document.getElementById("join-legacy-pin"),
     joinHint: document.getElementById("join-hint"),
     joinError: document.getElementById("join-error"),
     joinSubmitBtn: document.getElementById("join-submit-btn"),
@@ -390,7 +390,7 @@
       els.partyStatusBadge.textContent = "Locked & Drawn";
       els.partyStatusBadge.className = "badge badge-gold";
     } else if (isReview) {
-      els.partyStatusBadge.textContent = "Awaiting Review";
+      els.partyStatusBadge.textContent = "Finalizing Draw";
       els.partyStatusBadge.className = "badge badge-gold";
     } else {
       els.partyStatusBadge.textContent = "Lobby Open";
@@ -408,7 +408,7 @@
         els.startPartyBtn.hidden = true;
         els.hostStatusHint.textContent = isStarted
           ? "Assignments are published. Everyone can unwrap their own match below."
-          : "The random draw is ready. sugesh is reviewing it before it is shared.";
+          : "Participants are locked in. Matches will appear when the draw is finalized.";
       } else {
         els.startPartyBtn.hidden = false;
         els.startPartyBtn.disabled = members.length < 3;
@@ -435,16 +435,37 @@
         arrow.textContent = "gives to";
         const select = document.createElement("select");
         select.dataset.giverId = assignment.giver_id;
+        select.dataset.lastValid = assignment.recipient_id;
+        select.setAttribute("aria-label", `Recipient for ${assignment.giver_name}`);
         members.forEach((member) => {
           const option = document.createElement("option");
           option.value = member.id;
           option.textContent = member.name;
           option.selected = member.id === assignment.recipient_id;
+          option.disabled = member.id === assignment.giver_id;
           select.appendChild(option);
         });
         row.append(giver, arrow, select);
         els.assignmentReviewList.appendChild(row);
       });
+      const selects = [...els.assignmentReviewList.querySelectorAll("select[data-giver-id]")];
+      const refreshRecipientOptions = () => selects.forEach((select) => {
+        [...select.options].forEach((option) => {
+          option.disabled = option.value === select.dataset.giverId || selects.some(
+            (other) => other !== select && other.value === option.value
+          );
+        });
+      });
+      selects.forEach((select) => select.addEventListener("change", () => {
+        if (selects.some((other) => other !== select && other.value === select.value)) {
+          select.value = select.dataset.lastValid;
+          showToast("Each member needs a different recipient.");
+        } else {
+          select.dataset.lastValid = select.value;
+        }
+        refreshRecipientOptions();
+      }));
+      refreshRecipientOptions();
     }
 
     // Match section
@@ -477,7 +498,7 @@
     // Orbit Members Carousel
     els.rosterCount.textContent = `${members.length} / ${party.max_members}`;
     els.rosterSubtext.textContent = isReview
-      ? "The host has locked the group. The assignment draw is private while sugesh reviews it."
+      ? "Participants are locked in. Matches will appear here when the draw is finalized."
       : isStarted
       ? "Participants are locked in. Drag or click any member card to inspect."
       : `Share code ${party.code} with friends (${party.max_members - members.length} spots left).`;
@@ -538,10 +559,10 @@
 
     renderPartyData();
 
-    if (prevStatus === "lobby" && data?.party?.status === "started") {
+    if (prevStatus && prevStatus !== "started" && data?.party?.status === "started") {
       playFestiveChime([587.33, 739.99, 880, 1174.66]);
       burstConfetti();
-      showToast("The host started the party! Unwrap your Secret Santa match!");
+      showToast("Matches are ready! Unwrap your Secret Santa match!");
     }
   }
 
@@ -566,20 +587,28 @@
     }
   }
 
-  function handleLoginSubmit(e) {
-    e.preventDefault();
+  function profileFromGoogleUser(user) {
+    const metadata = user.user_metadata || {};
+    return {
+      username: (metadata.full_name || metadata.name || user.email?.split("@")[0] || "Guest").slice(0, 40),
+      email: user.email || "",
+      pin: "",
+    };
+  }
+
+  async function handleGoogleSignIn() {
     setError(els.loginError, "");
-    const username = els.loginUsername.value.trim();
-    const pin = els.loginPin.value.trim();
-
-    if (!username) return setError(els.loginError, "Please enter your name.");
-    if (!/^\d{4}$/.test(pin)) {
-      return setError(els.loginError, "Please enter a 4-digit numeric PIN (e.g. 1234).");
+    if (!requireConfigured(els.loginError)) return;
+    els.googleSignInBtn.disabled = true;
+    try {
+      const { error } = await state.supabase.auth.signInWithOAuth({
+        provider: "google",
+        options: { redirectTo: window.location.href },
+      });
+      if (error) setError(els.loginError, error.message);
+    } finally {
+      els.googleSignInBtn.disabled = false;
     }
-
-    saveUserProfile({ username, pin });
-    playFestiveChime([523.25, 659.25]);
-    showLandingView();
   }
 
   async function handleJoinSubmit(e) {
@@ -589,11 +618,13 @@
     if (!state.userProfile) return showLoginView();
 
     const code = els.joinCode.value.trim().toUpperCase();
-    const name = state.userProfile.username;
-    const pin = state.userProfile.pin;
+    const name = els.joinName.value.trim();
+    const pin = els.joinLegacyPin.value.trim();
     const hint = els.joinHint.value.trim();
 
     if (!code) return setError(els.joinError, "Please enter the party code.");
+    if (!name) return setError(els.joinError, "Please enter the name you use in this party.");
+    if (pin && !/^\d{4}$/.test(pin)) return setError(els.joinError, "The old party PIN must be 4 digits.");
 
     els.joinSubmitBtn.disabled = true;
     try {
@@ -633,7 +664,7 @@
     if (!state.userProfile) return showLoginView();
 
     const hostName = state.userProfile.username;
-    const hostPin = state.userProfile.pin;
+    const hostPin = "";
     const partyName = els.createPartyName.value.trim();
     const budget = els.createBudget.value.trim();
     const maxMembers = parseInt(els.createMaxMembers.value, 10);
@@ -710,8 +741,8 @@
     const max = state.partyData.party.max_members;
     const confirmMsg =
       count < max
-        ? `Only ${count} of ${max} friends have joined so far. Lock in these ${count} participants and create a private random draw for sugesh to review?`
-        : `Lock in all ${count} participants and create a private random draw for sugesh to review?`;
+        ? `Only ${count} of ${max} friends have joined so far. Lock in these ${count} participants and create a private random draw for your review?`
+        : `Lock in all ${count} participants and create a private random draw for your review?`;
 
     if (!window.confirm(confirmMsg)) return;
 
@@ -728,7 +759,7 @@
       await fetchPartyState(false);
       playFestiveChime([587.33, 739.99, 880, 1174.66]);
       burstConfetti();
-      showToast("Random draw ready for sugesh to review.");
+      showToast("Random draw is ready for review.");
     } finally {
       els.startPartyBtn.disabled = false;
     }
@@ -746,7 +777,6 @@
     try {
       const { error } = await state.supabase.rpc("review_party_assignments", {
         p_code: state.activeSession.partyCode,
-        p_participant_token: state.activeSession.participantToken,
         p_assignments: assignments,
         p_approve: true,
       });
@@ -790,10 +820,10 @@
 
   /* ---------- Event Binding ---------- */
   function bindEvents() {
-    els.loginForm.addEventListener("submit", handleLoginSubmit);
-    els.logoutBtn.addEventListener("click", () => {
+    els.googleSignInBtn.addEventListener("click", handleGoogleSignIn);
+    els.logoutBtn.addEventListener("click", async () => {
+      if (state.configured) await state.supabase.auth.signOut();
       saveUserProfile(null);
-      els.loginPin.value = "";
       showLoginView();
     });
     els.joinForm.addEventListener("submit", handleJoinSubmit);
@@ -844,7 +874,7 @@
   }
 
   /* ---------- Init ---------- */
-  function init() {
+  async function init() {
     loadPrefs();
     updateHeaderControls();
     initSupabase();
@@ -873,7 +903,14 @@
       }
     }
 
-    state.userProfile = loadUserProfile();
+    if (state.configured) {
+      const { data, error } = await state.supabase.auth.getSession();
+      state.userProfile = !error && data.session?.user
+        ? profileFromGoogleUser(data.session.user)
+        : null;
+    }
+    saveUserProfile(state.userProfile);
+    if (state.userProfile) els.joinName.value = state.userProfile.username;
 
     // Pre-fill ?code=XXXXXX from invite links
     const params = new URLSearchParams(window.location.search);

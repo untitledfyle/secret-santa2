@@ -54,37 +54,11 @@
           <span class="badge badge-gold">Welcome</span>
           <h2>Sign In to Secret Santa</h2>
           <p class="subtitle">
-            Enter your name and a 4-digit PIN. This keeps your Secret Santa match private across devices.
+            Use your Google account to join or host a Secret Santa party.
           </p>
-
-          <div class="form-stack">
-            <label class="field">
-              <span>Your Name</span>
-              <input
-                id="login-username"
-                type="text"
-                placeholder="e.g. Alex"
-                maxlength="40"
-                required
-              />
-            </label>
-            <label class="field">
-              <span>4-Digit PIN</span>
-              <input
-                id="login-pin"
-                type="password"
-                inputmode="numeric"
-                maxlength="4"
-                placeholder="••••"
-                required
-              />
-            </label>
-          </div>
-
           <div id="login-error" class="alert-error" role="alert" hidden></div>
-
-          <button id="login-submit-btn" class="primary-btn full-width" type="submit">
-            <span>Continue</span>
+          <button id="google-signin-btn" class="primary-btn full-width" type="button">
+            <span>Continue with Google</span>
             <span aria-hidden="true">→</span>
           </button>
         </form>
@@ -120,6 +94,14 @@
                   autocomplete="off"
                   required
                 />
+              </label>
+              <label class="field">
+                <span>Your Name in This Party</span>
+                <input id="join-name" type="text" maxlength="40" required />
+              </label>
+              <label class="field">
+                <span>Old 4-Digit PIN <small class="field-note">(only when reconnecting to a party made before Google sign-in)</small></span>
+                <input id="join-legacy-pin" type="password" inputmode="numeric" maxlength="4" placeholder="Optional" />
               </label>
               <label class="field">
                 <span>Your Wish / Gift Hint <small class="field-note">(optional)</small></span>
@@ -283,7 +265,7 @@
         </section>
 
         <div id="assignment-pending-note" class="assignment-pending-note" hidden>
-          The random draw is ready and waiting for sugesh to review before anyone can see their match.
+          Matches will appear here once the draw is finalized.
         </div>
 
         <!-- SECRET MATCH REVEAL CARD (SHOWN ONCE PUBLISHED) -->
