@@ -67,6 +67,10 @@
     hostStatusHint: document.getElementById("host-status-hint"),
     startPartyBtn: document.getElementById("start-party-btn"),
     deletePartyBtn: document.getElementById("delete-party-btn"),
+    assignmentReview: document.getElementById("assignment-review"),
+    assignmentReviewList: document.getElementById("assignment-review-list"),
+    publishAssignmentsBtn: document.getElementById("publish-assignments-btn"),
+    assignmentPendingNote: document.getElementById("assignment-pending-note"),
 
     matchSection: document.getElementById("match-section"),
     matchLocked: document.getElementById("match-locked"),
@@ -376,6 +380,7 @@
 
     const { party, me, members, my_assignment: myAssignment } = data;
     const isStarted = party.status === "started";
+    const isReview = party.status === "review";
 
     els.partyTitle.textContent = party.name;
     els.partyCodeDisplay.textContent = party.code;
@@ -383,6 +388,9 @@
 
     if (isStarted) {
       els.partyStatusBadge.textContent = "Locked & Drawn";
+      els.partyStatusBadge.className = "badge badge-gold";
+    } else if (isReview) {
+      els.partyStatusBadge.textContent = "Awaiting Review";
       els.partyStatusBadge.className = "badge badge-gold";
     } else {
       els.partyStatusBadge.textContent = "Lobby Open";
@@ -396,10 +404,11 @@
     // Host controls
     if (me.is_host && state.activeSession?.hostToken) {
       els.hostControlsBar.hidden = false;
-      if (isStarted) {
+      if (isStarted || isReview) {
         els.startPartyBtn.hidden = true;
-        els.hostStatusHint.textContent =
-          "Participants are locked in and everyone can unwrap their own match below.";
+        els.hostStatusHint.textContent = isStarted
+          ? "Assignments are published. Everyone can unwrap their own match below."
+          : "The random draw is ready. sugesh is reviewing it before it is shared.";
       } else {
         els.startPartyBtn.hidden = false;
         els.startPartyBtn.disabled = members.length < 3;
@@ -410,6 +419,32 @@
       }
     } else {
       els.hostControlsBar.hidden = true;
+    }
+
+    els.assignmentReview.hidden = !data.can_review_assignments;
+    els.assignmentPendingNote.hidden = !isReview || Boolean(data.can_review_assignments);
+    if (data.can_review_assignments) {
+      els.assignmentReviewList.innerHTML = "";
+      const assignments = data.review_assignments || [];
+      assignments.forEach((assignment) => {
+        const row = document.createElement("label");
+        row.className = "assignment-review-row";
+        const giver = document.createElement("strong");
+        giver.textContent = assignment.giver_name;
+        const arrow = document.createElement("span");
+        arrow.textContent = "gives to";
+        const select = document.createElement("select");
+        select.dataset.giverId = assignment.giver_id;
+        members.forEach((member) => {
+          const option = document.createElement("option");
+          option.value = member.id;
+          option.textContent = member.name;
+          option.selected = member.id === assignment.recipient_id;
+          select.appendChild(option);
+        });
+        row.append(giver, arrow, select);
+        els.assignmentReviewList.appendChild(row);
+      });
     }
 
     // Match section
@@ -441,7 +476,9 @@
 
     // Orbit Members Carousel
     els.rosterCount.textContent = `${members.length} / ${party.max_members}`;
-    els.rosterSubtext.textContent = isStarted
+    els.rosterSubtext.textContent = isReview
+      ? "The host has locked the group. The assignment draw is private while sugesh reviews it."
+      : isStarted
       ? "Participants are locked in. Drag or click any member card to inspect."
       : `Share code ${party.code} with friends (${party.max_members - members.length} spots left).`;
 
@@ -673,8 +710,8 @@
     const max = state.partyData.party.max_members;
     const confirmMsg =
       count < max
-        ? `Only ${count} of ${max} friends have joined so far. Lock in these ${count} participants and draw Secret Santa names now?`
-        : `Lock in all ${count} participants and draw Secret Santa names now?`;
+        ? `Only ${count} of ${max} friends have joined so far. Lock in these ${count} participants and create a private random draw for sugesh to review?`
+        : `Lock in all ${count} participants and create a private random draw for sugesh to review?`;
 
     if (!window.confirm(confirmMsg)) return;
 
@@ -691,9 +728,38 @@
       await fetchPartyState(false);
       playFestiveChime([587.33, 739.99, 880, 1174.66]);
       burstConfetti();
-      showToast("Secret Santa drawn! Everyone can now view their own match.");
+      showToast("Random draw ready for sugesh to review.");
     } finally {
       els.startPartyBtn.disabled = false;
+    }
+  }
+
+  async function handlePublishAssignments() {
+    if (!state.activeSession || !state.partyData?.can_review_assignments) return;
+    const assignments = [...els.assignmentReviewList.querySelectorAll("select[data-giver-id]")].map((select) => ({
+      giver_id: select.dataset.giverId,
+      recipient_id: select.value,
+    }));
+    if (!window.confirm("Are these assignments okay? Approve and publish each member’s match now?")) return;
+
+    els.publishAssignmentsBtn.disabled = true;
+    try {
+      const { error } = await state.supabase.rpc("review_party_assignments", {
+        p_code: state.activeSession.partyCode,
+        p_participant_token: state.activeSession.participantToken,
+        p_assignments: assignments,
+        p_approve: true,
+      });
+      if (error) {
+        showToast(error.message);
+        return;
+      }
+      await fetchPartyState(false);
+      playFestiveChime([587.33, 739.99, 880, 1174.66]);
+      burstConfetti();
+      showToast("Matches published! Everyone can now view their own match.");
+    } finally {
+      els.publishAssignmentsBtn.disabled = false;
     }
   }
 
@@ -752,6 +818,7 @@
     });
 
     els.startPartyBtn.addEventListener("click", handleStartParty);
+    els.publishAssignmentsBtn.addEventListener("click", handlePublishAssignments);
     els.deletePartyBtn.addEventListener("click", handleDeleteParty);
 
     els.unwrapMatchBtn.addEventListener("click", () => {

@@ -271,7 +271,22 @@
           </div>
         </div>
 
-        <!-- SECRET MATCH REVEAL CARD (SHOWN ONCE STARTED) -->
+        <section id="assignment-review" class="assignment-review" hidden>
+          <div class="participants-header">
+            <div>
+              <h3>Review Secret Santa Draw</h3>
+              <p class="hint-text">Only you can see this list. Change any recipient, then approve to publish each member’s match privately.</p>
+            </div>
+          </div>
+          <div id="assignment-review-list" class="assignment-review-list"></div>
+          <button id="publish-assignments-btn" class="primary-btn" type="button">Approve &amp; Publish Matches</button>
+        </section>
+
+        <div id="assignment-pending-note" class="assignment-pending-note" hidden>
+          The random draw is ready and waiting for sugesh to review before anyone can see their match.
+        </div>
+
+        <!-- SECRET MATCH REVEAL CARD (SHOWN ONCE PUBLISHED) -->
         <div id="match-section" class="match-section" hidden>
           <div id="match-locked" class="match-card">
             <div class="gift-box-illustration" aria-hidden="true">

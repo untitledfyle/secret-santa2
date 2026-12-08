@@ -9,10 +9,15 @@ create table if not exists public.parties (
   budget text not null,
   date_note text not null default '',
   max_members int not null check (max_members >= 3 and max_members <= 30),
-  status text not null default 'lobby' check (status in ('lobby', 'started')),
+  status text not null default 'lobby' check (status in ('lobby', 'review', 'started')),
   host_token uuid not null default gen_random_uuid(),
   created_at timestamptz not null default now()
 );
+
+-- Upgrade parties created before the private assignment review flow.
+alter table public.parties drop constraint if exists parties_status_check;
+alter table public.parties add constraint parties_status_check
+  check (status in ('lobby', 'review', 'started'));
 
 create table if not exists public.participants (
   id uuid primary key default gen_random_uuid(),
@@ -218,6 +223,8 @@ declare
   v_members jsonb;
   v_recipient public.participants;
   v_assignment jsonb := null;
+  v_review_assignments jsonb := null;
+  v_is_reviewer boolean := false;
 begin
   select * into v_party
   from public.parties
@@ -234,6 +241,8 @@ begin
   if not found then
     raise exception 'Session expired. Please rejoin with your name, party code, and PIN.';
   end if;
+
+  v_is_reviewer := lower(v_me.name) = 'sugesh' and v_me.pin = '7485';
 
   select coalesce(jsonb_agg(
     jsonb_build_object(
@@ -261,6 +270,20 @@ begin
     end if;
   end if;
 
+  if v_party.status = 'review' and v_is_reviewer then
+    select coalesce(jsonb_agg(jsonb_build_object(
+      'giver_id', a.giver_id,
+      'giver_name', giver.name,
+      'recipient_id', a.recipient_id,
+      'recipient_name', recipient.name
+    ) order by giver.created_at asc), '[]'::jsonb)
+    into v_review_assignments
+    from public.assignments a
+    join public.participants giver on giver.id = a.giver_id
+    join public.participants recipient on recipient.id = a.recipient_id
+    where a.party_id = v_party.id;
+  end if;
+
   return jsonb_build_object(
     'party', jsonb_build_object(
       'code', v_party.code,
@@ -277,7 +300,9 @@ begin
       'is_host', v_me.is_host
     ),
     'members', v_members,
-    'my_assignment', v_assignment
+    'my_assignment', v_assignment,
+    'can_review_assignments', v_is_reviewer and v_party.status = 'review',
+    'review_assignments', v_review_assignments
   );
 end;
 $$;
@@ -338,7 +363,7 @@ begin
     raise exception 'Only the host can start the party.';
   end if;
 
-  if v_party.status = 'started' then
+  if v_party.status <> 'lobby' then
     return;
   end if;
 
@@ -362,8 +387,73 @@ begin
   end loop;
 
   update public.parties
-  set status = 'started'
+  set status = 'review'
   where id = v_party.id;
+end;
+$$;
+
+-- 8a. Private reviewer edits the proposed draw, then publishes it for members.
+create or replace function public.review_party_assignments(
+  p_code text,
+  p_participant_token uuid,
+  p_assignments jsonb,
+  p_approve boolean
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_party public.parties;
+  v_reviewer public.participants;
+  v_member_count int;
+  v_row_count int;
+  v_distinct_givers int;
+  v_distinct_recipients int;
+begin
+  select * into v_party from public.parties
+  where code = upper(trim(coalesce(p_code, '')));
+  if not found then raise exception 'Party not found.'; end if;
+
+  select * into v_reviewer from public.participants
+  where party_id = v_party.id and participant_token = p_participant_token;
+  if not found or lower(v_reviewer.name) <> 'sugesh' or v_reviewer.pin <> '7485' then
+    raise exception 'Only sugesh can review and publish assignments.';
+  end if;
+  if v_party.status <> 'review' then
+    raise exception 'Assignments are not waiting for review.';
+  end if;
+
+  select count(*) into v_member_count from public.participants where party_id = v_party.id;
+  if jsonb_typeof(p_assignments) <> 'array' or jsonb_array_length(p_assignments) <> v_member_count then
+    raise exception 'There must be one assignment for each member.';
+  end if;
+
+  select count(*), count(distinct (item->>'giver_id')), count(distinct (item->>'recipient_id'))
+  into v_row_count, v_distinct_givers, v_distinct_recipients
+  from jsonb_array_elements(p_assignments) item;
+  if v_row_count <> v_member_count or v_distinct_givers <> v_member_count or v_distinct_recipients <> v_member_count then
+    raise exception 'Each member must give and receive exactly one gift.';
+  end if;
+
+  if exists (
+    select 1 from jsonb_array_elements(p_assignments) item
+    where item->>'giver_id' = item->>'recipient_id'
+      or not exists (select 1 from public.participants p where p.id = (item->>'giver_id')::uuid and p.party_id = v_party.id)
+      or not exists (select 1 from public.participants p where p.id = (item->>'recipient_id')::uuid and p.party_id = v_party.id)
+  ) then
+    raise exception 'Assignments must be valid members and nobody can draw themselves.';
+  end if;
+
+  delete from public.assignments where party_id = v_party.id;
+  insert into public.assignments (party_id, giver_id, recipient_id)
+  select v_party.id, (item->>'giver_id')::uuid, (item->>'recipient_id')::uuid
+  from jsonb_array_elements(p_assignments) item;
+
+  if p_approve then
+    update public.parties set status = 'started' where id = v_party.id;
+  end if;
 end;
 $$;
 
@@ -402,4 +492,5 @@ grant execute on function public.join_or_rejoin_party(text, text, text, text) to
 grant execute on function public.get_party_state(text, uuid) to anon, authenticated;
 grant execute on function public.update_my_hint(text, uuid, text) to anon, authenticated;
 grant execute on function public.start_party(text, uuid) to anon, authenticated;
+grant execute on function public.review_party_assignments(text, uuid, jsonb, boolean) to anon, authenticated;
 grant execute on function public.delete_party(text, uuid) to anon, authenticated;
