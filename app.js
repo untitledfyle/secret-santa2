@@ -4,6 +4,7 @@
   const SESSIONS_KEY = "northpole_party_sessions_v1";
   const PREFS_KEY = "northpole_ui_prefs_v1";
   const PROFILE_KEY = "northpole_user_profile_v1";
+  const PENDING_PARTY_CODE_KEY = "northpole_pending_party_code_v1";
   const POLL_INTERVAL_MS = 8000;
 
   const state = {
@@ -250,7 +251,9 @@
       return;
     }
 
-    state.supabase = window.supabase.createClient(url, key);
+    state.supabase = window.supabase.createClient(url, key, {
+      auth: { flowType: "pkce", detectSessionInUrl: true },
+    });
     state.configured = true;
     els.configWarning.hidden = true;
   }
@@ -601,9 +604,13 @@
     if (!requireConfigured(els.loginError)) return;
     els.googleSignInBtn.disabled = true;
     try {
+      const inviteCode = (new URLSearchParams(window.location.search).get("code") || "").trim().toUpperCase();
+      if (/^[A-Z0-9]{6}$/.test(inviteCode)) {
+        localStorage.setItem(PENDING_PARTY_CODE_KEY, inviteCode);
+      }
       const { error } = await state.supabase.auth.signInWithOAuth({
         provider: "google",
-        options: { redirectTo: window.location.href },
+        options: { redirectTo: `${window.location.origin}${window.location.pathname}` },
       });
       if (error) setError(els.loginError, error.message);
     } finally {
@@ -908,13 +915,28 @@
       state.userProfile = !error && data.session?.user
         ? profileFromGoogleUser(data.session.user)
         : null;
+      if (error) setError(els.loginError, `Google sign-in could not be restored: ${error.message}`);
     }
     saveUserProfile(state.userProfile);
     if (state.userProfile) els.joinName.value = state.userProfile.username;
 
     // Pre-fill ?code=XXXXXX from invite links
     const params = new URLSearchParams(window.location.search);
-    const codeParam = (params.get("code") || "").trim().toUpperCase();
+    const queryCode = (params.get("code") || "").trim().toUpperCase();
+    const pendingCode = localStorage.getItem(PENDING_PARTY_CODE_KEY) || "";
+    const codeParam = pendingCode || (/^[A-Z0-9]{6}$/.test(queryCode) ? queryCode : "");
+    if (state.userProfile && pendingCode) localStorage.removeItem(PENDING_PARTY_CODE_KEY);
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    const callbackError = params.get("error_description") || params.get("error") ||
+      hashParams.get("error_description") || hashParams.get("error");
+    if (callbackError && !state.userProfile) {
+      setError(els.loginError, `Google sign-in failed: ${callbackError}`);
+    } else if (queryCode && !/^[A-Z0-9]{6}$/.test(queryCode) && !state.userProfile && !error) {
+      setError(els.loginError, "Google returned to the app, but Supabase did not finish sign-in. Check the Google provider and callback URLs in Supabase.");
+    }
+    if (state.userProfile && queryCode && !/^[A-Z0-9]{6}$/.test(queryCode)) {
+      window.history.replaceState({}, document.title, `${window.location.origin}${window.location.pathname}`);
+    }
     if (codeParam) {
       els.joinCode.value = codeParam;
       const saved = getSavedSessions().find((s) => s.partyCode === codeParam);
